@@ -14,7 +14,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ImportError } from "../errors.js";
 import { formatPlan } from "../format.js";
 import { buildPlan } from "../plan.js";
-import { applyWrites, planWrites } from "../write.js";
+import { applyWrites, planWrites, type WritePlan } from "../write.js";
 
 let root: string;
 
@@ -809,23 +809,73 @@ describe("environment from Compose", () => {
     "",
   ].join("\n");
 
-  it("writes names as secrets and literal values to the gitignored project .env", () => {
+  const interpolationValueNote = (key: string) =>
+    `Compose interpolation cannot read the container environment value for ${key}; add the project value to the project .env`;
+  const missingValueNote = (key: string) =>
+    `no literal value in docker-compose.yml for ${key}; add it to the project .env`;
+  const collisionNote = (key: string) =>
+    `container literal not copied for ${key}: Compose interpolation reads the project .env, not container environment; add the project value there`;
+
+  function importLiteralAndReference(
+    referenceLines: string[],
+    options: {
+      key?: string;
+      literalValue?: string;
+      literalService?: string;
+      referenceService?: string;
+      referenceImage?: string;
+      projectEnv?: boolean;
+    } = {},
+  ) {
+    const key = options.key ?? "DB_PASSWORD";
+    const literalValue = options.literalValue ?? "example-user:container-only@db";
+    const literalService = options.literalService ?? "api";
+    const referenceService = options.referenceService ?? "db";
+    const referenceImage = options.referenceImage ?? "postgres:16";
+    const literalBlock = [
+      `  ${literalService}:`,
+      "    image: busybox:1",
+      "    environment:",
+      `      ${key}: ${literalValue}`,
+    ].join("\n");
+    const referenceBlock = [
+      `  ${referenceService}:`,
+      `    image: ${referenceImage}`,
+      "    environment:",
+      ...referenceLines.map((line) => `      ${line}`),
+    ].join("\n");
+    tree({
+      "docker-compose.yml": ["services:", literalBlock, referenceBlock, ""].join("\n"),
+      ...(options.projectEnv ? { ".env": "DB_PASSWORD=project-only\n" } : {}),
+    });
+    return planWrites(buildPlan(root), false);
+  }
+
+  function expectProjectEnvAfterApply(writes: WritePlan, projectEnv: boolean): void {
+    applyWrites(writes);
+    if (projectEnv)
+      expect(readFileSync(join(root, ".env"), "utf8")).toBe("DB_PASSWORD=project-only\n");
+    else expect(existsSync(join(root, ".env"))).toBe(false);
+  }
+
+  it("writes secret-shaped values to the gitignored project .env and keeps plain literals in env", () => {
     tree({ "docker-compose.yml": compose, ".env": "API_TOKEN=keep-me\n" });
     const writes = planWrites(buildPlan(root), false);
     applyWrites(writes);
     const api = JSON.parse(readFileSync(serviceJson("api"), "utf8"));
     const db = JSON.parse(readFileSync(serviceJson("db"), "utf8"));
-    // A pure ${API_TOKEN} holds no secret itself: it is committed and read from .env at start.
-    expect(api.env).toEqual({ API_TOKEN: "${API_TOKEN}" });
-    expect(api.secrets).toEqual({ required: ["DATABASE_URL"] });
-    expect(db.secrets).toEqual({ required: ["POSTGRES_PASSWORD"] });
+    // A bare credential reference has no value in the Compose file, so it stays a required secret.
+    expect(api).not.toHaveProperty("env");
+    expect(api.secrets).toEqual({ required: ["API_TOKEN", "DATABASE_URL"] });
+    expect(db.env).toEqual({ POSTGRES_PASSWORD: "example" });
+    expect(db).not.toHaveProperty("secrets");
     expect(readFileSync(serviceJson("api"), "utf8")).not.toContain("postgres://");
 
     const env = readFileSync(join(root, ".env"), "utf8");
     expect(env).toContain("API_TOKEN=keep-me\n");
     expect(env).not.toContain("${API_TOKEN}");
     expect(env).toContain("DATABASE_URL=postgres://app:example@db:5432/app\n");
-    expect(env).toContain("POSTGRES_PASSWORD=example\n");
+    expect(env).not.toContain("POSTGRES_PASSWORD=");
     expect(readFileSync(join(root, ".gitignore"), "utf8").split("\n")).toContain(".env");
 
     const api_item = writes.items.find((i) => i.service.name === "api");
@@ -834,11 +884,299 @@ describe("environment from Compose", () => {
     );
   });
 
+  it("keeps a literal credential in env and reserves secrets for interpolated values", () => {
+    tree({
+      "docker-compose.yml": [
+        "services:",
+        "  db:",
+        "    image: postgres:16",
+        "    environment:",
+        "      POSTGRES_USER: postgres",
+        "      POSTGRES_PASSWORD: postgres",
+        "  worker:",
+        "    image: example/worker:1",
+        "    environment:",
+        "      DB_PASSWORD: ${DB_PASSWORD}",
+        "",
+      ].join("\n"),
+      ".env": "EXISTING=1\n",
+    });
+    const writes = planWrites(buildPlan(root), false);
+    applyWrites(writes);
+    const db = JSON.parse(readFileSync(serviceJson("db"), "utf8"));
+    const worker = JSON.parse(readFileSync(serviceJson("worker"), "utf8"));
+    expect(db.env).toEqual({ POSTGRES_PASSWORD: "postgres", POSTGRES_USER: "postgres" });
+    expect(db).not.toHaveProperty("secrets");
+    expect(worker).not.toHaveProperty("env");
+    expect(worker.secrets).toEqual({ required: ["DB_PASSWORD"] });
+    expect(writes.env.add).not.toHaveProperty("POSTGRES_PASSWORD");
+    expect(readFileSync(join(root, ".env"), "utf8")).toBe("EXISTING=1\n");
+  });
+
+  it.each([
+    { value: "postgres", committed: true },
+    { value: "password", committed: true },
+    { value: "example", committed: true },
+    { value: "changeme", committed: true },
+    { value: "hunter2", committed: false },
+    { value: "s3cr3t", committed: false },
+    { value: "P@ssw0rd!", committed: false },
+    { value: "my-secret-value", committed: false },
+    { value: "SECRET_TOKEN_mysql", committed: false },
+  ])("classifies POSTGRES_PASSWORD literal $value", ({ value, committed }) => {
+    tree({
+      "docker-compose.yml": [
+        "services:",
+        "  db:",
+        "    image: postgres:16",
+        "    environment:",
+        `      POSTGRES_PASSWORD: ${value}`,
+        "",
+      ].join("\n"),
+    });
+    const writes = planWrites(buildPlan(root), false);
+    const db = writes.items.find((i) => i.service.name === "db")?.manifest;
+    if (committed) {
+      expect(db?.env).toEqual({ POSTGRES_PASSWORD: value });
+      expect(db).not.toHaveProperty("secrets");
+      expect(writes.env.add).not.toHaveProperty("POSTGRES_PASSWORD");
+    } else {
+      expect(db).not.toHaveProperty("env");
+      expect(db?.secrets).toEqual({ required: ["POSTGRES_PASSWORD"] });
+      expect(writes.env.add).toHaveProperty("POSTGRES_PASSWORD", value);
+    }
+  });
+
+  it("requires the referenced variable for an aliased credential and keeps nested fallbacks", () => {
+    tree({
+      "docker-compose.yml": [
+        "services:",
+        "  db:",
+        "    image: postgres:16",
+        "    environment:",
+        "      POSTGRES_PASSWORD: ${DB_PASSWORD}",
+        "      NESTED_PASSWORD: ${NESTED_PASSWORD:-${FALLBACK_PASSWORD}}",
+        "",
+      ].join("\n"),
+    });
+    const writes = planWrites(buildPlan(root), false);
+    const db = writes.items.find((i) => i.service.name === "db")?.manifest;
+    expect(db?.env).toEqual({
+      POSTGRES_PASSWORD: "${DB_PASSWORD}",
+      NESTED_PASSWORD: "${NESTED_PASSWORD:-${FALLBACK_PASSWORD}}",
+    });
+    expect(db?.secrets).toEqual({ required: ["DB_PASSWORD"] });
+  });
+
+  it.each(["db_password", "Db_PASSWORD"])(
+    "keeps an aliased credential mapping without requiring unsupported name %s",
+    (name) => {
+      tree({
+        "docker-compose.yml": [
+          "services:",
+          "  db:",
+          "    image: postgres:16",
+          "    environment:",
+          `      POSTGRES_PASSWORD: \${${name}}`,
+          "",
+        ].join("\n"),
+      });
+      const writes = planWrites(buildPlan(root), false);
+      const db = writes.items.find((i) => i.service.name === "db");
+      expect(db?.manifest.env).toEqual({ POSTGRES_PASSWORD: `\${${name}}` });
+      expect(db?.manifest).not.toHaveProperty("secrets");
+      expect(writes.env.add).not.toHaveProperty(name);
+      expect(db?.notes).toContain(
+        `referenced environment name ${name} cannot be required as a secret (Flisk accepts A-Z, 0-9 and _); the env mapping is kept`,
+      );
+      expect(db?.notes).toContain(`env reads ${name} from the project .env; add them there`);
+    },
+  );
+
+  it.each([false, true])(
+    "does not resolve an aliased credential from a sibling container literal with project env present %s",
+    (hasProjectEnv) => {
+      tree({
+        "docker-compose.yml": [
+          "services:",
+          "  db:",
+          "    image: postgres:16",
+          "    environment:",
+          "      POSTGRES_PASSWORD: ${DB_PASSWORD}",
+          "      DB_PASSWORD: container-only",
+          "",
+        ].join("\n"),
+        ...(hasProjectEnv ? { ".env": "DB_PASSWORD=project-only\n" } : {}),
+      });
+      const writes = planWrites(buildPlan(root), false);
+      const db = writes.items.find((i) => i.service.name === "db");
+      expect(db?.manifest.env).toEqual({
+        POSTGRES_PASSWORD: "${DB_PASSWORD}",
+        DB_PASSWORD: "container-only",
+      });
+      expect(db?.manifest.secrets).toEqual({ required: ["DB_PASSWORD"] });
+      expect(writes.env.add).not.toHaveProperty("DB_PASSWORD");
+      const containerValue = interpolationValueNote("DB_PASSWORD");
+      const missing = missingValueNote("DB_PASSWORD");
+      if (hasProjectEnv) expect(db?.notes).not.toContain(containerValue);
+      else expect(db?.notes).toContain(containerValue);
+      expect(db?.notes).not.toContain(missing);
+      expectProjectEnvAfterApply(writes, hasProjectEnv);
+    },
+  );
+
+  it.each([
+    {
+      label: "a braced reference with the literal service first",
+      reference: "${DB_PASSWORD}",
+      literalService: "api",
+      referenceService: "db",
+      projectEnv: false,
+    },
+    {
+      label: "a braced reference with the referencing service first",
+      reference: "${DB_PASSWORD}",
+      literalService: "web",
+      referenceService: "db",
+      projectEnv: false,
+    },
+    {
+      label: "a braced reference with an existing project value",
+      reference: "${DB_PASSWORD}",
+      literalService: "api",
+      referenceService: "db",
+      projectEnv: true,
+    },
+    {
+      label: "an unbraced reference with the literal service first",
+      reference: "$DB_PASSWORD",
+      literalService: "api",
+      referenceService: "db",
+      projectEnv: false,
+    },
+    {
+      label: "an unbraced reference with the referencing service first",
+      reference: "$DB_PASSWORD",
+      literalService: "web",
+      referenceService: "db",
+      projectEnv: false,
+    },
+    {
+      label: "an unbraced reference with an existing project value",
+      reference: "$DB_PASSWORD",
+      literalService: "api",
+      referenceService: "db",
+      projectEnv: true,
+    },
+  ])(
+    "does not supply a cross-service project reference from a container literal with $label",
+    ({ literalService, referenceService, reference, projectEnv }) => {
+      const writes = importLiteralAndReference([`POSTGRES_PASSWORD: ${reference}`], {
+        literalService,
+        referenceService,
+        projectEnv,
+      });
+      expect(writes.items.map((item) => item.service.name)).toEqual(
+        [literalService, referenceService].sort(),
+      );
+      const literal = writes.items.find((i) => i.service.name === literalService);
+      const referenceItem = writes.items.find((i) => i.service.name === referenceService);
+      expect(literal?.manifest.secrets).toEqual({ required: ["DB_PASSWORD"] });
+      expect(referenceItem?.manifest.env).toEqual({ POSTGRES_PASSWORD: reference });
+      expect(referenceItem?.manifest.secrets).toEqual({ required: ["DB_PASSWORD"] });
+      expect(writes.env.add).not.toHaveProperty("DB_PASSWORD");
+      const containerValue = interpolationValueNote("DB_PASSWORD");
+      const missing = missingValueNote("DB_PASSWORD");
+      const collision = collisionNote("DB_PASSWORD");
+      if (projectEnv) {
+        expect(referenceItem?.notes).not.toContain(containerValue);
+        expect(literal?.notes).not.toContain(collision);
+      } else {
+        expect(referenceItem?.notes).toContain(containerValue);
+        expect(literal?.notes).toContain(collision);
+      }
+      expect(referenceItem?.notes).not.toContain(missing);
+      expectProjectEnvAfterApply(writes, projectEnv);
+    },
+  );
+
+  it("treats an escaped unbraced reference as container text, not project interpolation", () => {
+    const writes = importLiteralAndReference(["POSTGRES_PASSWORD: $$DB_PASSWORD"]);
+    const literal = writes.items.find((i) => i.service.name === "api");
+    const escaped = writes.items.find((i) => i.service.name === "db");
+    expect(escaped?.manifest).not.toHaveProperty("env");
+    expect(escaped?.manifest.secrets).toEqual({ required: ["POSTGRES_PASSWORD"] });
+    expect(writes.env.add).toHaveProperty("POSTGRES_PASSWORD", "$$DB_PASSWORD");
+    expect(writes.env.add).toHaveProperty("DB_PASSWORD", "example-user:container-only@db");
+    expect(literal?.notes).not.toContain(collisionNote("DB_PASSWORD"));
+  });
+
+  it("carries a literal dollar in a mixed unbraced Compose template", () => {
+    const writes = importLiteralAndReference(["NOTE: cost$ $DB_NAME"], {
+      key: "DB_NAME",
+      referenceService: "app",
+      referenceImage: "example/app:1",
+    });
+    const literal = writes.items.find((i) => i.service.name === "api");
+    const app = writes.items.find((i) => i.service.name === "app");
+    expect(app?.manifest.env).toEqual({ NOTE: "cost$ $DB_NAME" });
+    expect(app?.manifest).not.toHaveProperty("secrets");
+    expect(literal?.manifest.secrets).toEqual({ required: ["DB_NAME"] });
+    expect(writes.env.add).not.toHaveProperty("DB_NAME");
+    expect(literal?.notes).toContain(collisionNote("DB_NAME"));
+  });
+
+  it("carries nested unbraced references in braced Compose expressions", () => {
+    const writes = importLiteralAndReference([
+      "POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-$DB_PASSWORD}",
+      "ALT_PASSWORD: ${ALT_PASSWORD-$DB_PASSWORD}",
+      "PRESENT_PASSWORD: ${PRESENT_PASSWORD+$DB_PASSWORD}",
+    ]);
+    const literal = writes.items.find((i) => i.service.name === "api");
+    const db = writes.items.find((i) => i.service.name === "db");
+    expect(db?.manifest.env).toEqual({
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-$DB_PASSWORD}",
+      ALT_PASSWORD: "${ALT_PASSWORD-$DB_PASSWORD}",
+      PRESENT_PASSWORD: "${PRESENT_PASSWORD+$DB_PASSWORD}",
+    });
+    expect(db?.manifest).not.toHaveProperty("secrets");
+    expect(literal?.manifest.secrets).toEqual({ required: ["DB_PASSWORD"] });
+    expect(writes.env.add).not.toHaveProperty("DB_PASSWORD");
+    expect(literal?.notes).toContain(collisionNote("DB_PASSWORD"));
+  });
+
+  it("treats an escaped dollar inside a braced fallback as escaped text, not a reference", () => {
+    const writes = importLiteralAndReference([
+      "POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-$$DB_PASSWORD}",
+    ]);
+    const literal = writes.items.find((i) => i.service.name === "api");
+    const db = writes.items.find((i) => i.service.name === "db");
+    expect(db?.manifest.env).toEqual({
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-$$DB_PASSWORD}",
+    });
+    expect(db?.manifest).not.toHaveProperty("secrets");
+    expect(literal?.manifest.secrets).toEqual({ required: ["DB_PASSWORD"] });
+    expect(writes.env.add).toHaveProperty("DB_PASSWORD", "example-user:container-only@db");
+    expect(literal?.notes).not.toContain(collisionNote("DB_PASSWORD"));
+  });
+
+  it("says Compose interpolation cannot read a plain container literal across services", () => {
+    const writes = importLiteralAndReference(["POSTGRES_PASSWORD: ${DB_PASSWORD}"], {
+      literalValue: "container-only",
+    });
+    const reference = writes.items.find((i) => i.service.name === "db");
+    expect(reference?.manifest.secrets).toEqual({ required: ["DB_PASSWORD"] });
+    expect(reference?.notes).toContain(interpolationValueNote("DB_PASSWORD"));
+    expect(reference?.notes).not.toContain(missingValueNote("DB_PASSWORD"));
+  });
+
   it("names a value it could not copy", () => {
     tree({ "docker-compose.yml": compose });
     const writes = planWrites(buildPlan(root), false);
     const api = writes.items.find((i) => i.service.name === "api");
-    expect(api?.notes).toContain("env reads API_TOKEN from the project .env; add them there");
+    expect(api?.notes).toContain(
+      "no literal value in docker-compose.yml for API_TOKEN; add it to the project .env",
+    );
     expect(writes.env.add).not.toHaveProperty("API_TOKEN");
   });
 
@@ -1064,12 +1402,13 @@ describe("environment values that cannot be secrets go into service.json env", (
     "    image: redis:7",
   ].join("\n");
 
-  it("commits literals and ${VAR} references, and keeps credential names and values that hold one secret", () => {
+  it("commits plain literals and references, and keeps secret-shaped values and bare credential references secret", () => {
     tree({ "docker-compose.yml": compose });
     const writes = planWrites(buildPlan(root), false);
     applyWrites(writes);
     const app = JSON.parse(readFileSync(serviceJson("app"), "utf8"));
     expect(app.env).toEqual({
+      API_KEY: "12345",
       CACHE: "redis:6379",
       ENABLED: "true",
       EXTERNAL: "https://example.com/",
@@ -1079,21 +1418,24 @@ describe("environment values that cannot be secrets go into service.json env", (
       PROXY: "socks5://tubehaus-vpn:1080",
       PUBLIC_URL: "${APP_URL}",
       RETRIES: "3",
-      SESSION_TTL: "${SESSION_TTL}",
     });
-    // A credential name and a URL with a password stay out of service.json.
-    expect(app.secrets).toEqual({ required: ["API_KEY", "DB_URL"] });
+    // A URL with a password and a bare credential reference stay out of service.json.
+    expect(app.secrets).toEqual({ required: ["DB_URL", "SESSION_TTL"] });
     expect(readFileSync(serviceJson("app"), "utf8")).not.toContain("hunter2");
     const env = readFileSync(join(root, ".env"), "utf8");
     expect(env).toContain("DB_URL=postgres://user:hunter2@invidious-db/app\n");
     expect(env).not.toContain("HT_INVIDIOUS=");
+    expect(env).not.toContain("API_KEY=");
   });
 
-  it("names the variables a committed ${VAR} reference needs, but not one with a default", () => {
+  it("names the variables a committed ${VAR} reference needs, and a bare credential reference it could not copy", () => {
     tree({ "docker-compose.yml": compose });
     const writes = planWrites(buildPlan(root), false);
     const notes = writes.items.find((i) => i.service.name === "app")?.notes.join("\n");
-    expect(notes).toContain("env reads APP_URL, SESSION_TTL from the project .env; add them there");
+    expect(notes).toContain("env reads APP_URL from the project .env; add them there");
+    expect(notes).toContain(
+      "no literal value in docker-compose.yml for SESSION_TTL; add it to the project .env",
+    );
     expect(notes).not.toContain("APP_PORT");
   });
 });
@@ -1587,7 +1929,7 @@ describe("Compose round trip: routed ports, healthchecks and env survive an expo
     expect(text).toContain("is kept as Compose wrote it; Flisk probes with it instead of /up");
   });
 
-  it("commits pure Compose expressions whatever their name, and literals unless they hold a credential", () => {
+  it("commits pure Compose expressions with defaults and plain literals, and keeps secret-shaped values secret", () => {
     const { manifest } = imported(
       [
         "services:",
@@ -1601,25 +1943,29 @@ describe("Compose round trip: routed ports, healthchecks and env survive an expo
         "      PMA_HOST: lychee_db",
         "      MODE: worker",
         "      DB_PASS: literal",
+        "      POSTGRES_PASSWORD: password",
         "      DSN: mysql://root:pw@db/app",
         "      HOOK: https://hooks.example.com/x?token=abc",
         "      BLOB: AbCdEf0123456789AbCdEf0123456789xyz",
+        "      API_TOKEN: AbCdEf0123456789AbCdEf0123456789xyz",
         "      NOTE: my-secret-value",
         '      MIXED: "x${A}"',
       ].join("\n"),
     );
     expect(manifest("api").env).toEqual({
       APP_KEY: "${APP_KEY:-}",
+      DB_PASS: "literal",
       DB_PASSWORD: "${DB_PASSWORD:-password}",
       MIXED: "x${A}",
       MODE: "worker",
       NESTED: "${A:-${B:-file}}",
       PMA_HOST: "lychee_db",
       PORT_DASH: "${PORT-8080}",
+      POSTGRES_PASSWORD: "password",
     });
     expect(manifest("api").secrets.required.sort()).toEqual([
+      "API_TOKEN",
       "BLOB",
-      "DB_PASS",
       "DSN",
       "HOOK",
       "NOTE",
@@ -1637,7 +1983,7 @@ describe("a project .env that git tracks (Symfony-style committed defaults)", ()
     "      NTFY_LISTEN_HTTP: ':80'",
     "      NTFY_VISITOR_REQUEST_LIMIT_REPLENISH: 5s",
     "      NTFY_AUTH_FILE: /var/lib/ntfy/auth.db",
-    "      API_TOKEN: s3cr3t",
+    "      API_TOKEN: AbCdEf0123456789AbCdEf0123456789xyz",
   ].join("\n");
   const tracked = "APP_ENV=dev\n";
 
@@ -1654,7 +2000,9 @@ describe("a project .env that git tracks (Symfony-style committed defaults)", ()
     const { writes, manifest } = importTracked("/.env.local\n");
     expect(readFileSync(join(root, ".env"), "utf8")).toBe(tracked);
     expect(readFileSync(join(root, ".gitignore"), "utf8")).toBe("/.env.local\n");
-    expect(readFileSync(join(root, ".env.local"), "utf8")).toContain("API_TOKEN=s3cr3t\n");
+    expect(readFileSync(join(root, ".env.local"), "utf8")).toContain(
+      "API_TOKEN=AbCdEf0123456789AbCdEf0123456789xyz\n",
+    );
     expect(writes.env).toMatchObject({ tracked: ".env" });
     expect(manifest.envFile).toEqual(["../../../.env.local"]);
     expect(manifest.secrets).toEqual({ required: ["API_TOKEN"] });
@@ -1664,7 +2012,7 @@ describe("a project .env that git tracks (Symfony-style committed defaults)", ()
     const { manifest } = importTracked("vendor/\n");
     expect(readFileSync(join(root, ".env"), "utf8")).toBe(tracked);
     expect(readFileSync(join(root, ".flisk", ".env.import"), "utf8")).toContain(
-      "API_TOKEN=s3cr3t\n",
+      "API_TOKEN=AbCdEf0123456789AbCdEf0123456789xyz\n",
     );
     expect(readFileSync(join(root, ".gitignore"), "utf8")).toBe("vendor/\n.flisk/.env.import\n");
     expect(manifest.envFile).toEqual(["../../../.flisk/.env.import"]);
@@ -1775,7 +2123,7 @@ describe("env values that mix Compose expressions with literal text", () => {
         '      SERVER_NAME: "${SERVER_NAME:-localhost, :443}, php:80"',
         '      DATABASE_URL: "postgres://app:${DB_PASSWORD}@database:5432/app"',
         '      API_TOKEN: "tok-${SUFFIX}"',
-        '      BAD: "x$Y${Z}"',
+        '      BAD: "x${Z"',
         '      MONGODB_CONNECTIONSTRING: "mongodb://${U:-app}:${P:-${ROOT:-changeme}}@mongodb:27017/eddi?authSource=eddi"',
         '      HOOK_URL: "https://x.example.com/${PATH_PART}?token=abc"',
       ].join("\n"),
